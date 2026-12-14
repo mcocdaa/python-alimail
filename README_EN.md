@@ -197,7 +197,7 @@ alimail inbox --email user@example.com [--size 10]   # List inbox messages
 alimail read <message-id> --email user@example.com   # Read one message
 alimail search --email user@example.com [--size 20] "subject:hello"
 alimail send --from user@example.com --to a@example.com \
-  --subject "Hi" --text "Body" [--html "..."] [--yes] # Dry-run by default; requires --yes to send
+  --subject "Hi" --text "Body" [--html "..."] [--dry-run | --yes]
 alimail check [--email user@example.com]             # Run read-only permission self-check
 alimail call <operation-name> [--path k=v ...] [--query k=v ...] [--json-body '{"k":"v"}']
 alimail ops [list] [--grep keyword] [--tag category] # List 112 operations
@@ -205,7 +205,7 @@ alimail ops show <operation-name>                    # Inspect operation metadat
 alimail raw GET /v2/domains [--query k=v ...] [--json-body '{"k":"v"}']
 ```
 
-Global options: `--app-id`, `--app-secret`, `--base`, `--timeout`, `--json`, `--version`.
+Global options (accepted before or after subcommands): `--app-id`, `--app-secret`, `--base`, `--timeout`, `--json` (pure JSON stdout), `--version`.
 
 ---
 

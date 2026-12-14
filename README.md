@@ -39,7 +39,7 @@
 | 112 个接口全覆盖 | 组织、域名、用户、部门、邮件组、公共联系人、邮件、日历、隔离区、收信规则、审计日志、文件流 |
 | 两种鉴权模式 | 企业应用 `app_id`/`app_secret`（OAuth2 `client_credentials`）与个人 MCP token |
 | 内置权限自检 | `alimail check` 一次性探测一组只读接口，输出 ✅/❌ 矩阵，直接看出缺哪个 scope |
-| Host 自动回退 | 国内 Host `alimail-cn.aliyuncs.com` 取 token 失败时自动改试新加坡 `alimail-sg.aliyuncs.com` |
+| Host 自动回退 | 未显式指定 Host 时，国内 Host `alimail-cn.aliyuncs.com` 取 token 失败自动改试新加坡 `alimail-sg.aliyuncs.com` |
 | 类型化异常 | 401 / 403 / 404 / 429 / 5xx / 网络错误分别映射为独立异常类 |
 | Python + CLI 双形态 | 同一套能力：脚本里调 `Client`，终端里用 `alimail` |
 | 离线测试 | 单测全部 mock HTTP，不访问真实租户、不依赖任何凭据 |
@@ -213,7 +213,7 @@ alimail inbox --email user@example.com [--size 10]   # 收件箱
 alimail read <message-id> --email user@example.com   # 读一封邮件
 alimail search --email user@example.com [--size 20] "subject:hello"
 alimail send --from user@example.com --to a@example.com \
-  --subject "Hi" --text "正文" [--html "..."] [--yes]   # 发送（不加 --yes 只预览）
+  --subject "Hi" --text "正文" [--html "..."] [--dry-run | --yes]
 alimail check [--email user@example.com]             # 权限自检矩阵
 alimail call <operation-name> [--path k=v ...] [--query k=v ...] [--json-body '{"k":"v"}']
 alimail ops [list] [--grep 关键字] [--tag 分类]        # 列出 operation
@@ -221,19 +221,18 @@ alimail ops show <operation-name>                    # 查看 operation 详情�
 alimail raw GET /v2/domains [--query k=v ...] [--json-body '{"k":"v"}']
 ```
 
-全局参数：`--app-id`、`--app-secret`、`--base`、`--timeout`、`--json`（输出 JSON）、`--version`。
+全局参数（可放在子命令前或后）：`--app-id`、`--app-secret`、`--base`、`--timeout`、`--json`（输出纯 JSON）、`--version`。
 全局环境变量：`ALIMAIL_APP_ID`、`ALIMAIL_APP_SECRET`、`ALIMAIL_BASE`（MCP 模式用 `ALIMAIL_MCP_TOKEN`、`ALIMAIL_EMAIL`）。
 
 示例：
 
 ```bash
 alimail call list_users --query size=5
-alimail ops show list_users
-alimail raw GET /v2/domains
+alimail ops show list_users --json
+alimail raw GET /v2/domains --json
 ```
 
-`alimail send` 不加 `--yes` 时只打印 DRY RUN 预览并返回非 0（退出码 2），加 `--yes` 才会真正发送；
-内部按官方两步流程「创建草稿 → 发送草稿」执行。**发送不可逆**，脚本里请先预览再确认。
+`alimail send` 传 `--dry-run` 时打印预览并返回 0；既不加 `--dry-run` 也不加 `--yes` 时只打印 DRY RUN 预览并返回退出码 2；加 `--yes` 才会按官方两步流程「创建草稿 → 发送草稿」真正发送。**发送不可逆**，脚本里请先预览再确认。
 
 ## 权限与 Scope
 
@@ -294,43 +293,6 @@ ruff check .
 
 测试全部离线（mock HTTP），不需要任何真实凭据。贡献流程、提交规范、加新接口的步骤见
 [CONTRIBUTING.md](CONTRIBUTING.md)；安全问题请按 [SECURITY.md](SECURITY.md) 私下报告。
-
-## English
-
-**python-alimail** is an **unofficial** Python SDK and CLI for the
-[Alibaba Mail (Alibaba Enterprise Mail)](https://mailhelp.aliyun.com/docs/) OpenAPI.
-
-> This project is not affiliated with, endorsed by, or sponsored by Alibaba Cloud or
-> Alibaba Mail. The official documentation is the source of truth for API behavior.
-
-- Zero runtime dependencies — standard library only
-- Covers 112 API operations across 17 categories
-- Two auth modes: enterprise application `app_id`/`app_secret` (OAuth2
-  `client_credentials`) and a personal MCP token
-- Built-in permission self-check (`alimail check`) that probes read-only endpoints and
-  prints a ✅/❌ matrix per scope
-- Automatic host fallback from `alimail-cn.aliyuncs.com` to `alimail-sg.aliyuncs.com`
-- Typed errors: `APIError` subclasses (`AuthError`, `PermissionDenied`, `NotFound`,
-  `RateLimitError`, `ServerError`), plus `TransportError` for network failures and
-  `ConfigError` for missing credentials
-
-```bash
-pip install alimail
-export ALIMAIL_APP_ID="your-app-id"
-export ALIMAIL_APP_SECRET="your-app-secret"
-alimail token
-alimail inbox --email user@example.com --size 5
-```
-
-```python
-from alimail import Client
-
-client = Client.from_env()
-print(client.users.list(size=5))
-```
-
-Requires Python 3.10+. Documentation: [quickstart](docs/quickstart.md) ·
-[permissions](docs/permissions.md) · [pitfalls](docs/pitfalls.md).
 
 ## License
 

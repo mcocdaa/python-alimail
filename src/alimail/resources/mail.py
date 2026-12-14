@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
+from ..errors import AlimailError
 from . import q, recipients
 
 INBOX_FOLDER_ID = "2"
@@ -292,6 +293,6 @@ class MailResource:
         if not message_id and isinstance(draft, dict):
             message_id = draft.get("id")
         if not message_id:
-            raise ValueError(f"create_draft response does not contain a message id: {draft!r}")
+            raise AlimailError(f"create_draft response does not contain a message id: {draft!r}")
         result = self.send_draft(email, str(message_id), save_to_sent=save_to_sent)
         return {"draft": draft, "send": result}

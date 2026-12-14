@@ -18,9 +18,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._version import __version__
 from .errors import TransportError
 
-USER_AGENT = "python-alimail/0.1.0 (+https://github.com/mcocdaa/python-alimail)"
+USER_AGENT = f"python-alimail/{__version__} (+https://github.com/mcocdaa/python-alimail)"
 
 
 @dataclass

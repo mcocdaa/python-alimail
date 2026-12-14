@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import unittest
 
+from alimail.errors import AlimailError
 from alimail.resources import q, recipients
 from tests.fakes import json_response, make_client, url_path, url_query
 
@@ -423,10 +424,11 @@ class MailDraftAndSendTests(ResourceTestCase):
         self.assertEqual(url_path(transport.calls[1].url), f"{USER_ROOT}/messages/raw-id/send")
         self.assertEqual(transport.calls[1].json_body["id"], "raw-id")
 
-    def test_send_without_draft_id_raises_value_error(self):
+    def test_send_without_draft_id_raises_alimail_error(self):
         client, transport = self.new_client([json_response(200, {})])
-        with self.assertRaises(ValueError) as ctx:
+        with self.assertRaises(AlimailError) as ctx:
             client.mail.send(EMAIL, to="x@example.test", subject="Hi")
+        self.assertNotIsInstance(ctx.exception, ValueError)
         self.assertIn("does not contain a message id", str(ctx.exception))
         self.assertEqual(transport.call_count, 1)
 

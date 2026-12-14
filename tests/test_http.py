@@ -9,7 +9,7 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
-from alimail import _http
+from alimail import __version__, _http
 from alimail.errors import AlimailError, TransportError
 
 
@@ -131,6 +131,7 @@ class RequestBodyTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.get_header("Accept"), "application/json")
         self.assertEqual(request.get_header("User-agent"), _http.USER_AGENT)
+        self.assertIn(f"python-alimail/{__version__}", _http.USER_AGENT)
 
     @patch("alimail._http.urllib.request.urlopen")
     def test_custom_headers_override_defaults(self, urlopen):

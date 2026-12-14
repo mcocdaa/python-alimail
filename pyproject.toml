@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "非官方 · 阿里邮箱（Alibaba Mail）OpenAPI Python SDK & CLI｜零依赖 · 112 接口 · 内置权限自检"
 readme = "README.md"
 requires-python = ">=3.10"
+dependencies = []
 license = { text = "MIT" }
 authors = [{ name = "mcocdaa" }]
 keywords = ["alimail", "alibaba-mail", "aliyun", "openapi", "email", "sdk", "cli"]

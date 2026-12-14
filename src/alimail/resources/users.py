@@ -7,8 +7,6 @@ from typing import Any
 
 from . import q
 
-REQUEST_SELECT_FIELDS = ("id", "email", "name", "nickname", "status", "type", "departmentIds")
-
 
 class UsersResource:
     """``/v2/users`` family."""

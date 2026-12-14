@@ -422,6 +422,18 @@ class CliSendTests(unittest.TestCase):
         self.assertIn("配置错误", err)
         self.assertEqual(transport.call_count, 0)
 
+    def test_send_malformed_draft_response_returns_error_exit(self):
+        client, transport = make_client([json_response(200, {})], email="sender@example.test")
+        with patched_client(client):
+            code, out, err = run_cli(
+                ["send", "--to", "a@example.test", "--subject", "Hi", "--yes", "--json"]
+            )
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(out, "")
+        self.assertIn("错误:", err)
+        self.assertIn("does not contain a message id", err)
+        self.assertEqual(transport.call_count, 1)
+
 
 class CliRawAndCallTests(unittest.TestCase):
     def test_raw_get_prints_status_and_body(self):

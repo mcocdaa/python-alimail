@@ -189,9 +189,24 @@ class CliDirectoryCommandTests(unittest.TestCase):
     def test_token_command_json_output(self):
         client, _ = make_client([])
         with patched_client(client):
-            code, out, _ = run_cli(["--json", "token"])
+            code, out, err = run_cli(["--json", "token"])
         self.assertEqual(code, EXIT_OK)
-        self.assertIn('"token": "test-access-token"', out)
+        self.assertEqual(err, "")
+        self.assertEqual(
+            json.loads(out),
+            {"mode": "app", "base": APP_BASE, "token": "test-access-token"},
+        )
+
+    def test_token_command_json_flag_after_subcommand(self):
+        client, _ = make_client([])
+        with patched_client(client):
+            code, out, err = run_cli(["token", "--json"])
+        self.assertEqual(code, EXIT_OK)
+        self.assertEqual(err, "")
+        self.assertEqual(
+            json.loads(out),
+            {"mode": "app", "base": APP_BASE, "token": "test-access-token"},
+        )
 
     def test_token_force_fetches_again(self):
         client, transport = make_client(
@@ -613,6 +628,188 @@ class CliErrorHandlingTests(unittest.TestCase):
         self.assertEqual(code, EXIT_USAGE)
         self.assertIn("from:    configured@example.test", out)
         self.assertEqual(transport.call_count, 0)
+
+
+class CliJsonPurityAndFlagPositionTests(unittest.TestCase):
+    def test_ops_list_json_before_and_after_subcommand(self):
+        for argv in (["--json", "ops"], ["ops", "--json"], ["ops", "list", "--json"]):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli(argv)
+                self.assertEqual(code, EXIT_OK)
+                self.assertEqual(err, "")
+                payload = json.loads(out)
+                self.assertEqual(payload["count"], 112)
+                self.assertEqual(len(payload["operations"]), 112)
+                self.assertIn("list_users", {op["name"] for op in payload["operations"]})
+
+    def test_ops_show_json_before_and_after_subcommand(self):
+        for argv in (
+            ["--json", "ops", "show", "list_users"],
+            ["ops", "show", "list_users", "--json"],
+        ):
+            with self.subTest(argv=argv):
+                code, out, err = run_cli(argv)
+                self.assertEqual(code, EXIT_OK)
+                self.assertEqual(err, "")
+                payload = json.loads(out)
+                self.assertEqual(payload["name"], "list_users")
+                self.assertEqual(payload["method"], "GET")
+                self.assertEqual(payload["path"], "/v2/users")
+                self.assertIsInstance(payload["scopes"], list)
+
+    def test_raw_json_is_pure_on_success_and_error(self):
+        for argv, status, ok, expected_code in (
+            (["--json", "raw", "GET", "/v2/domains"], 200, True, EXIT_OK),
+            (
+                ["raw", "GET", "/v2/domains", "--json", "--json-body", '{"x":1}'],
+                200,
+                True,
+                EXIT_OK,
+            ),
+            (["raw", "GET", "/v2/domains", "--json"], 404, False, EXIT_ERROR),
+        ):
+            with self.subTest(argv=argv, status=status):
+                client, _ = make_client([json_response(status, {"items": []})])
+                with patched_client(client):
+                    code, out, err = run_cli(argv)
+                self.assertEqual(code, expected_code)
+                self.assertEqual(err, "")
+                payload = json.loads(out)
+                self.assertEqual(payload["status"], status)
+                self.assertEqual(payload["ok"], ok)
+                self.assertEqual(payload["data"], {"items": []})
+                self.assertIsInstance(payload["headers"], dict)
+
+    def test_send_dry_run_json_is_pure_and_offline_when_from_is_given(self):
+        for argv in (
+            [
+                "--json",
+                "send",
+                "--dry-run",
+                "--from",
+                "sender@example.test",
+                "--to",
+                "a@example.test, b@example.test",
+                "--subject",
+                "Hi",
+                "--text",
+                "hello",
+            ],
+            [
+                "send",
+                "--dry-run",
+                "--from",
+                "sender@example.test",
+                "--to",
+                "a@example.test, b@example.test",
+                "--subject",
+                "Hi",
+                "--text",
+                "hello",
+                "--json",
+            ],
+        ):
+            with self.subTest(argv=argv):
+                # No client patch: explicit --from + --dry-run must not require credentials.
+                code, out, err = run_cli(argv)
+                self.assertEqual(code, EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertEqual(
+                    json.loads(out),
+                    {
+                        "dry_run": True,
+                        "from": "sender@example.test",
+                        "to": ["a@example.test", "b@example.test"],
+                        "subject": "Hi",
+                        "text": "hello",
+                        "html": None,
+                    },
+                )
+
+    def test_send_without_yes_emits_pure_json_and_exits_usage(self):
+        client, transport = make_client([], email="sender@example.test")
+        with patched_client(client):
+            code, out, err = run_cli(
+                ["send", "--to", "a@example.test", "--subject", "Hi", "--json"]
+            )
+        self.assertEqual(code, EXIT_USAGE)
+        self.assertEqual(err, "")
+        self.assertEqual(transport.call_count, 0)
+        payload = json.loads(out)
+        self.assertTrue(payload["dry_run"])
+        self.assertEqual(payload["from"], "sender@example.test")
+        self.assertEqual(payload["to"], ["a@example.test"])
+
+    def test_send_dry_run_and_yes_are_mutually_exclusive(self):
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
+            main(
+                [
+                    "send",
+                    "--from",
+                    "sender@example.test",
+                    "--to",
+                    "a@example.test",
+                    "--subject",
+                    "Hi",
+                    "--dry-run",
+                    "--yes",
+                ]
+            )
+        self.assertEqual(ctx.exception.code, EXIT_USAGE)
+        self.assertIn("not allowed with argument", stderr.getvalue())
+
+    def test_send_rejects_empty_recipients(self):
+        code, out, err = run_cli(
+            [
+                "send",
+                "--dry-run",
+                "--from",
+                "sender@example.test",
+                "--to",
+                " , ",
+                "--subject",
+                "Hi",
+            ]
+        )
+        self.assertEqual(code, EXIT_USAGE)
+        self.assertEqual(out, "")
+        self.assertIn("参数错误", err)
+
+    def test_global_flags_work_before_and_after_subcommands(self):
+        parser = build_parser()
+        before = parser.parse_args(
+            ["--json", "--base", "https://custom.test", "--timeout", "12.5", "users"]
+        )
+        after = parser.parse_args(
+            ["users", "--json", "--base", "https://custom.test", "--timeout", "12.5"]
+        )
+        for parsed in (before, after):
+            self.assertTrue(parsed.json)
+            self.assertEqual(parsed.base, "https://custom.test")
+            self.assertEqual(parsed.timeout, 12.5)
+
+    def test_all_remaining_subcommands_emit_pure_json_with_trailing_flag(self):
+        cases = [
+            (["org", "--json"], {"name": "Org"}),
+            (["users", "--json"], {"users": [], "total": 0}),
+            (["folders", "--email", EMAIL, "--json"], {"folders": []}),
+            (["inbox", "--email", EMAIL, "--json"], {"messages": []}),
+            (["read", "m1", "--email", EMAIL, "--json"], {"message": {"id": "m1"}}),
+            (["search", "hi", "--email", EMAIL, "--json"], {"messages": []}),
+            (
+                ["call", "list_users", "--json", "--json-body", '{"k":1}'],
+                {"users": []},
+            ),
+        ]
+        for argv, payload in cases:
+            with self.subTest(argv=argv):
+                client, _ = make_client([json_response(200, payload)], email=EMAIL)
+                with patched_client(client):
+                    code, out, err = run_cli(argv)
+                self.assertEqual(code, EXIT_OK)
+                self.assertEqual(err, "")
+                self.assertIsInstance(json.loads(out), dict)
 
 
 if __name__ == "__main__":  # pragma: no cover

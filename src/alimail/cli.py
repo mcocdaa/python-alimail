@@ -12,6 +12,7 @@ from .check import format_report
 from .check import run as run_check
 from .client import Client
 from .errors import AlimailError, ConfigError
+from .operations import Operation
 from .resources.mail import DEFAULT_MESSAGE_DETAIL_SELECT
 
 EXIT_OK = 0
@@ -100,18 +101,31 @@ def _parse_pairs(pairs: list[str] | None) -> dict[str, str]:
     return result
 
 
+def _operation_dict(operation: Operation) -> dict[str, Any]:
+    return {
+        "name": operation.name,
+        "method": operation.method,
+        "path": operation.path,
+        "summary": operation.summary,
+        "tags": list(operation.tags),
+        "scopes": list(operation.scopes),
+        "operation_id": operation.operation_id,
+        "params": list(operation.params),
+    }
+
+
 # ----------------------------------------------------------------------
 # commands
 # ----------------------------------------------------------------------
 def cmd_token(args: argparse.Namespace) -> int:
     client = _client(args)
     token = client.token(force=args.force)
+    if args.json:
+        _dump({"mode": client.mode, "base": client.base, "token": token}, pretty=False)
+        return EXIT_OK
     print(f"mode: {client.mode}")
     print(f"base: {client.base}")
-    if args.json:
-        _dump({"mode": client.mode, "base": client.base, "token": token})
-    else:
-        print(f"token: {token[:10]}...{token[-4:]} (len={len(token)})")
+    print(f"token: {token[:10]}...{token[-4:]} (len={len(token)})")
     return EXIT_OK
 
 
@@ -169,19 +183,39 @@ def cmd_search(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    client = _client(args)
-    sender = args.sender or client.email
+    sender = args.sender
+    client: Client | None = None
+    if not sender:
+        client = _client(args)
+        sender = client.email
     if not sender:
         raise ConfigError("缺少发件邮箱：用 --from 指定")
     recipients = [item.strip() for item in args.to.split(",") if item.strip()]
-    if not args.yes:
-        print("DRY RUN —— 即将发送：")
-        print(f"  from:    {sender}")
-        print(f"  to:      {', '.join(recipients)}")
-        print(f"  subject: {args.subject}")
-        print(f"  text:    {args.text or ''}")
-        print("确认发送请加 --yes")
-        return EXIT_USAGE
+    if not recipients:
+        raise ValueError("收件人列表不能为空")
+    if args.dry_run or not args.yes:
+        if args.json:
+            _dump(
+                {
+                    "dry_run": True,
+                    "from": sender,
+                    "to": recipients,
+                    "subject": args.subject,
+                    "text": args.text,
+                    "html": args.html,
+                },
+                pretty=False,
+            )
+        else:
+            print("DRY RUN —— 即将发送：")
+            print(f"  from:    {sender}")
+            print(f"  to:      {', '.join(recipients)}")
+            print(f"  subject: {args.subject}")
+            print(f"  text:    {args.text or ''}")
+            print("确认发送请加 --yes")
+        return EXIT_OK if args.dry_run else EXIT_USAGE
+    if client is None:
+        client = _client(args)
     result = client.mail.send(
         sender,
         to=recipients,
@@ -243,6 +277,9 @@ def cmd_ops(args: argparse.Namespace) -> int:
         if not args.name:
             raise ValueError("用法: alimail ops show <operation-name>")
         operation = get_operation(args.name)
+        if args.json:
+            _dump(_operation_dict(operation), pretty=False)
+            return EXIT_OK
         print(f"name:   {operation.name}")
         print(f"method: {operation.method}")
         print(f"path:   {operation.path}")
@@ -268,6 +305,15 @@ def cmd_ops(args: argparse.Namespace) -> int:
         )
     if args.tag:
         operations = tuple(op for op in operations if args.tag in op.tags)
+    if args.json:
+        _dump(
+            {
+                "count": len(operations),
+                "operations": [_operation_dict(op) for op in operations],
+            },
+            pretty=False,
+        )
+        return EXIT_OK
     print(f"{len(operations)} operations")
     print(f"{'name':<38}{'method':<8}{'path':<52}summary")
     print("-" * 130)
@@ -281,20 +327,56 @@ def cmd_raw(args: argparse.Namespace) -> int:
     query = _parse_pairs(args.query)
     body = json.loads(args.json_body) if args.json_body else None
     response = client.raw(args.method, args.path, params=query or None, json=body)
-    print(f"HTTP {response.status}")
-    _dump(response.data, pretty=not args.json)
+    if args.json:
+        _dump(
+            {
+                "status": response.status,
+                "ok": response.ok,
+                "headers": response.headers,
+                "data": response.data,
+            },
+            pretty=False,
+        )
+    else:
+        print(f"HTTP {response.status}")
+        _dump(response.data, pretty=True)
     return EXIT_OK if response.ok else EXIT_ERROR
 
 
 # ----------------------------------------------------------------------
 # parser
 # ----------------------------------------------------------------------
-def _add_global(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--app-id", help="应用 ID（client_id），默认读环境变量 ALIMAIL_APP_ID")
-    parser.add_argument("--app-secret", help="应用 Secret，默认读环境变量 ALIMAIL_APP_SECRET")
-    parser.add_argument("--base", help="API Host，默认 https://alimail-cn.aliyuncs.com")
-    parser.add_argument("--timeout", type=float, default=30.0, help="请求超时秒数")
-    parser.add_argument("--json", action="store_true", help="以 JSON 输出")
+def _add_global(parser: argparse.ArgumentParser, *, suppress_defaults: bool = False) -> None:
+    def _opt(default: Any) -> dict[str, Any]:
+        return {"default": argparse.SUPPRESS if suppress_defaults else default}
+
+    parser.add_argument(
+        "--app-id",
+        help="应用 ID（client_id），默认读环境变量 ALIMAIL_APP_ID",
+        **_opt(None),
+    )
+    parser.add_argument(
+        "--app-secret",
+        help="应用 Secret，默认读环境变量 ALIMAIL_APP_SECRET",
+        **_opt(None),
+    )
+    parser.add_argument(
+        "--base",
+        help="API Host，默认 https://alimail-cn.aliyuncs.com",
+        **_opt(None),
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="请求超时秒数",
+        **_opt(30.0),
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以纯 JSON 输出",
+        **_opt(False),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -304,30 +386,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     _add_global(parser)
+    sub_global = argparse.ArgumentParser(add_help=False)
+    _add_global(sub_global, suppress_defaults=True)
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("token", help="打印/验证访问令牌")
+    p = sub.add_parser("token", parents=[sub_global], help="打印/验证访问令牌")
     p.add_argument("--force", action="store_true", help="忽略缓存，强制重新获取")
     p.set_defaults(func=cmd_token)
 
-    p = sub.add_parser("org", help="获取组织信息")
+    p = sub.add_parser("org", parents=[sub_global], help="获取组织信息")
     p.set_defaults(func=cmd_org)
 
-    p = sub.add_parser("users", help="查询用户列表")
+    p = sub.add_parser("users", parents=[sub_global], help="查询用户列表")
     p.add_argument("--size", type=int, default=20)
     p.add_argument("--filter", help="过滤表达式，例如 (email=*)")
     p.set_defaults(func=cmd_users)
 
-    p = sub.add_parser("folders", help="查询邮件文件夹")
+    p = sub.add_parser("folders", parents=[sub_global], help="查询邮件文件夹")
     p.add_argument("--email")
     p.set_defaults(func=cmd_folders)
 
-    p = sub.add_parser("inbox", help="查询收件箱")
+    p = sub.add_parser("inbox", parents=[sub_global], help="查询收件箱")
     p.add_argument("--email")
     p.add_argument("--size", type=int, default=10)
     p.set_defaults(func=cmd_inbox)
 
-    p = sub.add_parser("read", help="读取一封邮件（默认含正文 body）")
+    p = sub.add_parser("read", parents=[sub_global], help="读取一封邮件（默认含正文 body）")
     p.add_argument("message_id")
     p.add_argument("--email")
     p.add_argument(
@@ -337,40 +421,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.set_defaults(func=cmd_read)
 
-    p = sub.add_parser("search", help="搜索邮件")
+    p = sub.add_parser("search", parents=[sub_global], help="搜索邮件")
     p.add_argument("query")
     p.add_argument("--email")
     p.add_argument("--size", type=int, default=20)
     p.set_defaults(func=cmd_search)
 
-    p = sub.add_parser("send", help="发送邮件（会创建草稿再发送）")
+    p = sub.add_parser("send", parents=[sub_global], help="发送邮件（会创建草稿再发送）")
     p.add_argument("--from", dest="sender", help="发件邮箱")
     p.add_argument("--to", required=True, help="收件人，多个用逗号分隔")
     p.add_argument("--subject", required=True)
     p.add_argument("--text", help="纯文本正文")
     p.add_argument("--html", help="HTML 正文")
-    p.add_argument("--yes", action="store_true", help="确认发送（不加则只做 dry-run）")
+    confirm = p.add_mutually_exclusive_group()
+    confirm.add_argument("--yes", action="store_true", help="确认发送（不加则只做 dry-run）")
+    confirm.add_argument(
+        "--dry-run", action="store_true", help="只预览待发送邮件，不真正发送（退出码 0）"
+    )
     p.set_defaults(func=cmd_send)
 
-    p = sub.add_parser("check", help="只读权限自检")
+    p = sub.add_parser("check", parents=[sub_global], help="只读权限自检")
     p.add_argument("--email", help="用于用户维度探测的邮箱，默认自动选取第一个用户")
     p.set_defaults(func=cmd_check)
 
-    p = sub.add_parser("call", help="按 operation 名称调用任意接口")
+    p = sub.add_parser("call", parents=[sub_global], help="按 operation 名称调用任意接口")
     p.add_argument("operation")
     p.add_argument("--path", action="append", metavar="KEY=VALUE", help="路径参数，可重复")
     p.add_argument("--query", action="append", metavar="KEY=VALUE", help="查询参数，可重复")
     p.add_argument("--json-body", "--body", dest="json_body", help="JSON 请求体")
     p.set_defaults(func=cmd_call)
 
-    p = sub.add_parser("ops", help="列出/查看接口")
+    p = sub.add_parser("ops", parents=[sub_global], help="列出/查看接口")
     p.add_argument("action", nargs="?", default="list", choices=["list", "show"])
     p.add_argument("name", nargs="?")
     p.add_argument("--grep", help="按名称/路径/说明过滤")
     p.add_argument("--tag", help="按标签过滤")
     p.set_defaults(func=cmd_ops)
 
-    p = sub.add_parser("raw", help="直接发原始请求")
+    p = sub.add_parser("raw", parents=[sub_global], help="直接发原始请求")
     p.add_argument("method")
     p.add_argument("path")
     p.add_argument("--query", action="append", metavar="KEY=VALUE")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -55,7 +56,8 @@ class FileTokenCache:
             return {}
 
     def get(self, key: str) -> dict[str, Any] | None:
-        value = self._load().get(key)
+        with self._lock:
+            value = self._load().get(key)
         return value if isinstance(value, dict) else None
 
     def _write_atomic(self, data: dict[str, Any]) -> None:
@@ -63,23 +65,25 @@ class FileTokenCache:
         if os.name == "posix":
             with contextlib.suppress(OSError):
                 os.chmod(self.path.parent, 0o700)
-        tmp = self.path.with_suffix(".tmp")
         payload = json.dumps(data, ensure_ascii=False, indent=2)
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            dir=self.path.parent,
+        )
+        tmp = Path(tmp_name)
         try:
-            fh = os.fdopen(fd, "w", encoding="utf-8")
-        except BaseException:
-            os.close(fd)
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            raise
-        try:
+            try:
+                fh = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
             with fh:
                 fh.write(payload)
             if os.name == "posix":
                 with contextlib.suppress(OSError):
                     os.chmod(tmp, 0o600)
-            tmp.replace(self.path)
+            os.replace(tmp, self.path)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink()
@@ -101,7 +105,7 @@ class FileTokenCache:
                     self._write_atomic(data)
 
     def clear(self) -> None:
-        with contextlib.suppress(OSError):
+        with self._lock, contextlib.suppress(OSError):
             self.path.unlink()
 
 
@@ -148,10 +152,12 @@ class TokenManager:
                 return self._token
             cached = None if force else self.cache.get(cache_key(self.credentials))
             if cached and float(cached.get("expires_at", 0)) > self.clock() + self.skew:
-                self._token = str(cached["access_token"])
-                self._expires_at = float(cached["expires_at"])
-                self.base = str(cached.get("base") or self.credentials.base)
-                return self._token
+                cached_base = str(cached.get("base") or self.credentials.base)
+                if not self.credentials.base_explicit or cached_base == self.credentials.base:
+                    self._token = str(cached["access_token"])
+                    self._expires_at = float(cached["expires_at"])
+                    self.base = cached_base
+                    return self._token
             token, expires_in, base = self._fetch()
             self._token = token
             self.base = base
@@ -172,10 +178,11 @@ class TokenManager:
         so invalidation is a no-op in that mode."""
         if self.credentials.mode == "mcp":
             return
-        self._token = None
-        self._expires_at = 0.0
-        if self.credentials.mode == "app":
-            self.cache.delete(cache_key(self.credentials))
+        with self._lock:
+            self._token = None
+            self._expires_at = 0.0
+            if self.credentials.mode == "app":
+                self.cache.delete(cache_key(self.credentials))
 
     def _fetch(self) -> tuple[str, float, str]:
         assert self.credentials.app_id and self.credentials.app_secret

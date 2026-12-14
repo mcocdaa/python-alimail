@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -237,6 +238,50 @@ class TokenManagerFallbackTests(unittest.TestCase):
         self.assertEqual(transport.call_count, 1)
         self.assertIn(CUSTOM_BASE, str(ctx.exception))
 
+    def test_explicit_cn_pin_never_falls_back_to_singapore(self):
+        pinned_cn = Credentials(
+            base=DEFAULT_BASE,
+            app_id="app-id",
+            app_secret="app-secret",
+            base_explicit=True,
+        )
+        for failure in (
+            TransportError("dns failure"),
+            json_response(400, {"error": "invalid_client"}),
+        ):
+            with self.subTest(failure=type(failure).__name__):
+                transport = FakeTransport([failure, token_response("sg-token")])
+                manager = self._manager(pinned_cn, transport)
+                with self.assertRaises(AlimailError) as ctx:
+                    manager.get()
+                self.assertEqual(transport.urls, [DEFAULT_BASE + "/oauth2/v2.0/token"])
+                self.assertEqual(manager.base, DEFAULT_BASE)
+                self.assertNotIn(SG_BASE, str(ctx.exception))
+
+    def test_explicit_cn_pin_ignores_stale_sg_cache_entry(self):
+        pinned_cn = Credentials(
+            base=DEFAULT_BASE,
+            app_id="app-id",
+            app_secret="app-secret",
+            base_explicit=True,
+        )
+        key = cache_key(pinned_cn)
+        cache = RecordingCache(
+            {
+                key: {
+                    "access_token": "sg-cached-token",
+                    "expires_at": self.clock.now + 3600,
+                    "base": SG_BASE,
+                    "app_id": "app-id",
+                }
+            }
+        )
+        transport = FakeTransport([token_response("cn-fresh-token")])
+        manager = TokenManager(pinned_cn, cache=cache, transport=transport, clock=self.clock)
+        self.assertEqual(manager.get(), "cn-fresh-token")
+        self.assertEqual(manager.base, DEFAULT_BASE)
+        self.assertEqual(transport.urls, [DEFAULT_BASE + "/oauth2/v2.0/token"])
+
     def test_both_hosts_failing_raises_with_details(self):
         transport = FakeTransport([TransportError("dns failure"), TransportError("tls failure")])
         manager = self._manager(DEFAULT_HOST_CREDS, transport)
@@ -357,7 +402,7 @@ class FileTokenCacheTests(unittest.TestCase):
     def test_no_temporary_file_is_left_behind(self):
         cache = FileTokenCache(self.path)
         cache.set("one", {"a": 1})
-        self.assertFalse(self.path.with_suffix(".tmp").exists())
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
 
     @unittest.skipUnless(os.name == "posix", "POSIX file mode bits only")
     def test_set_enforces_0700_dir_and_0600_file_permissions(self):
@@ -379,22 +424,102 @@ class FileTokenCacheTests(unittest.TestCase):
         cache.set("two", {"b": 2})
         os.chmod(self.path, 0o644)
 
-        original_replace = Path.replace
-        with patch.object(
-            Path, "replace", autospec=True, side_effect=original_replace
-        ) as replace_spy:
+        original_replace = os.replace
+        with patch("alimail.auth.os.replace", side_effect=original_replace) as replace_spy:
             cache.delete("one")
 
         self.assertEqual(replace_spy.call_count, 1)
-        self.assertFalse(self.path.with_suffix(".tmp").exists())
+        tmp_src, dst = replace_spy.call_args.args
+        self.assertEqual(Path(dst), self.path)
+        self.assertEqual(Path(tmp_src).parent, self.path.parent)
+        self.assertNotEqual(Path(tmp_src), self.path.with_suffix(".tmp"))
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.assertIsNone(cache.get("one"))
         self.assertEqual(cache.get("two"), {"b": 2})
 
+    def test_concurrent_saves_and_deletes_across_instances_are_atomic(self):
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(6)
+
+        def writer(worker_id: int) -> None:
+            try:
+                barrier.wait()
+                # Separate instances exercise cross-process atomic temp-file replacement.
+                cache = FileTokenCache(self.path)
+                for idx in range(25):
+                    key = f"app-{worker_id}"
+                    cache.set(key, {"access_token": f"tok-{worker_id}-{idx}", "expires_at": idx})
+                    if idx % 5 == 0:
+                        cache.delete(key)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+
+        def reader() -> None:
+            try:
+                barrier.wait()
+                for _ in range(80):
+                    if self.path.exists():
+                        raw = self.path.read_text(encoding="utf-8")
+                        parsed = json.loads(raw)
+                        self.assertIsInstance(parsed, dict)
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer, args=(i,)) for i in range(4)]
+        threads.extend(threading.Thread(target=reader) for _ in range(2))
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+        parsed = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertIsInstance(parsed, dict)
+        if os.name == "posix":
+            self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+
+    def test_token_manager_invalidate_waits_for_lock_during_get(self):
+        entered_fetch = threading.Event()
+        allow_finish = threading.Event()
+        invalidate_done = threading.Event()
+        call_count = 0
+
+        def slow_transport(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                entered_fetch.set()
+                allow_finish.wait(timeout=2.0)
+            return token_response(f"tok-{call_count}")
+
+        cache = FileTokenCache(self.path)
+        manager = TokenManager(APP_CREDS, cache=cache, transport=slow_transport)
+
+        results: list[str] = []
+        getter = threading.Thread(target=lambda: results.append(manager.get()))
+        getter.start()
+        self.assertTrue(entered_fetch.wait(timeout=2.0))
+
+        invalidator = threading.Thread(target=lambda: (manager.invalidate(), invalidate_done.set()))
+        invalidator.start()
+
+        # invalidate() must block until get() releases self._lock.
+        self.assertFalse(invalidate_done.wait(timeout=0.05))
+        allow_finish.set()
+        getter.join(timeout=2.0)
+        invalidator.join(timeout=2.0)
+
+        self.assertTrue(invalidate_done.is_set())
+        self.assertEqual(results, ["tok-1"])
+        self.assertIsNone(cache.get(APP_CACHE_KEY))
+        self.assertEqual(manager.get(), "tok-2")
+
     def test_io_errors_never_raise(self):
         cache = FileTokenCache(self.path)
         cache.set("existing", {"a": 1})
-        with patch("alimail.auth.os.open", side_effect=OSError("disk full")):
+        with patch("alimail.auth.tempfile.mkstemp", side_effect=OSError("disk full")):
             cache.set("one", {"a": 1})
             cache.delete("existing")
         with patch.object(Path, "unlink", side_effect=OSError("busy")):

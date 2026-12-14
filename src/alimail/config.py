@@ -53,6 +53,7 @@ class Credentials:
     token: str | None = None
     email: str | None = None
     source: str = ""
+    base_explicit: bool = False
 
     @property
     def mode(self) -> str:
@@ -65,7 +66,13 @@ class Credentials:
 
     @property
     def base_is_default(self) -> bool:
-        return self.base == DEFAULT_BASE
+        return not self.base_explicit and self.base == DEFAULT_BASE
+
+
+def _normalize_base(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    return value.strip().rstrip("/") or None
 
 
 def _read_json(path: Path) -> Any | None:
@@ -104,11 +111,43 @@ def _from_accounts_file(path: Path, email: str | None = None) -> Credentials | N
                 break
     if not isinstance(chosen, dict) or not chosen.get("token"):
         return None
+    account_base = _normalize_base(chosen.get("baseUrl"))
     return Credentials(
-        base=str(chosen.get("baseUrl") or DEFAULT_BASE).rstrip("/"),
+        base=account_base or DEFAULT_BASE,
         token=str(chosen["token"]),
         email=chosen.get("email") or email,
         source=str(path),
+        base_explicit=account_base is not None,
+    )
+
+
+def _from_creds_file(
+    path: Path,
+    *,
+    explicit_base: str | None,
+    email: str | None,
+) -> Credentials | None:
+    data = _read_json(path)
+    if not isinstance(data, dict) or not (data.get("app_id") or data.get("token")):
+        return None
+    file_base = _normalize_base(data.get("base"))
+    resolved_base = explicit_base or file_base or DEFAULT_BASE
+    base_explicit = bool(explicit_base or file_base)
+    if data.get("token"):
+        return Credentials(
+            base=resolved_base,
+            token=str(data["token"]),
+            email=email or data.get("email"),
+            source=str(path),
+            base_explicit=base_explicit,
+        )
+    return Credentials(
+        base=resolved_base,
+        app_id=str(data.get("app_id")),
+        app_secret=str(data.get("app_secret") or ""),
+        email=email or data.get("email"),
+        source=str(path),
+        base_explicit=base_explicit,
     )
 
 
@@ -129,20 +168,26 @@ def load_credentials(
     home = home or _home()
 
     email = email or env.get("ALIMAIL_EMAIL")
-    base = (base or env.get("ALIMAIL_BASE") or "").rstrip("/") or None
+    explicit_base = _normalize_base(base) or _normalize_base(env.get("ALIMAIL_BASE"))
+    base_explicit = explicit_base is not None
 
     # 1) explicit arguments win over everything else
     if token:
         return Credentials(
-            base=base or DEFAULT_BASE, token=token, email=email, source="arguments/env"
+            base=explicit_base or DEFAULT_BASE,
+            token=token,
+            email=email,
+            source="arguments/env",
+            base_explicit=base_explicit,
         )
     if app_id and app_secret:
         return Credentials(
-            base=base or DEFAULT_BASE,
+            base=explicit_base or DEFAULT_BASE,
             app_id=app_id,
             app_secret=app_secret,
             email=email,
             source="arguments/env",
+            base_explicit=base_explicit,
         )
 
     # 2) environment variables (application credentials, then a personal token)
@@ -150,66 +195,40 @@ def load_credentials(
     env_app_secret = env.get("ALIMAIL_APP_SECRET")
     if env_app_id and env_app_secret:
         return Credentials(
-            base=base or DEFAULT_BASE,
+            base=explicit_base or DEFAULT_BASE,
             app_id=env_app_id,
             app_secret=env_app_secret,
             email=email,
             source="arguments/env",
+            base_explicit=base_explicit,
         )
     env_token = env.get("ALIMAIL_MCP_TOKEN")
     if env_token:
         return Credentials(
-            base=base or DEFAULT_BASE, token=env_token, email=email, source="arguments/env"
+            base=explicit_base or DEFAULT_BASE,
+            token=env_token,
+            email=email,
+            source="arguments/env",
+            base_explicit=base_explicit,
         )
 
-    # 2) project-local credentials file
-    local = cwd / CREDS_FILENAME
-    data = _read_json(local)
-    if isinstance(data, dict) and (data.get("app_id") or data.get("token")):
-        if data.get("token"):
-            return Credentials(
-                base=str(base or data.get("base") or DEFAULT_BASE).rstrip("/"),
-                token=str(data["token"]),
-                email=email or data.get("email"),
-                source=str(local),
-            )
-        return Credentials(
-            base=str(base or data.get("base") or DEFAULT_BASE).rstrip("/"),
-            app_id=str(data.get("app_id")),
-            app_secret=str(data.get("app_secret") or ""),
-            email=email or data.get("email"),
-            source=str(local),
-        )
+    # 3) project-local credentials file, then 4) user credentials file
+    for creds_path in (cwd / CREDS_FILENAME, home / ".alimail" / "creds.json"):
+        creds = _from_creds_file(creds_path, explicit_base=explicit_base, email=email)
+        if creds is not None:
+            return creds
 
-    # 3) user credentials file
-    user_file = home / ".alimail" / "creds.json"
-    data = _read_json(user_file)
-    if isinstance(data, dict) and (data.get("app_id") or data.get("token")):
-        if data.get("token"):
-            return Credentials(
-                base=str(base or data.get("base") or DEFAULT_BASE).rstrip("/"),
-                token=str(data["token"]),
-                email=email or data.get("email"),
-                source=str(user_file),
-            )
-        return Credentials(
-            base=str(base or data.get("base") or DEFAULT_BASE).rstrip("/"),
-            app_id=str(data.get("app_id")),
-            app_secret=str(data.get("app_secret") or ""),
-            email=email or data.get("email"),
-            source=str(user_file),
-        )
-
-    # 4) personal MCP account file
+    # 5) personal MCP account file
     for path in _accounts_paths(home):
         creds = _from_accounts_file(path, email)
         if creds is not None:
-            if base:
+            if explicit_base:
                 creds = Credentials(
-                    base=base,
+                    base=explicit_base,
                     token=creds.token,
                     email=creds.email,
                     source=creds.source,
+                    base_explicit=True,
                 )
             return creds
 

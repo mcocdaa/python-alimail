@@ -78,7 +78,42 @@ class LoadCredentialsEnvironmentTests(ConfigTestCase):
             }
         )
         self.assertEqual(creds.base, "https://api.example.test")
+        self.assertTrue(creds.base_explicit)
         self.assertFalse(creds.base_is_default)
+
+    def test_explicit_cn_base_argument_marks_base_as_pinned(self):
+        creds = self.load(
+            app_id="id",
+            app_secret="secret",
+            base=DEFAULT_BASE,
+        )
+        self.assertEqual(creds.base, DEFAULT_BASE)
+        self.assertTrue(creds.base_explicit)
+        self.assertFalse(creds.base_is_default)
+
+    def test_explicit_cn_base_in_env_marks_base_as_pinned(self):
+        creds = self.load(
+            env={
+                "ALIMAIL_APP_ID": "env-id",
+                "ALIMAIL_APP_SECRET": "env-secret",
+                "ALIMAIL_BASE": DEFAULT_BASE + "/",
+            }
+        )
+        self.assertEqual(creds.base, DEFAULT_BASE)
+        self.assertTrue(creds.base_explicit)
+        self.assertFalse(creds.base_is_default)
+
+    def test_blank_base_env_keeps_default_discovery(self):
+        creds = self.load(
+            env={
+                "ALIMAIL_APP_ID": "env-id",
+                "ALIMAIL_APP_SECRET": "env-secret",
+                "ALIMAIL_BASE": "   ",
+            }
+        )
+        self.assertEqual(creds.base, DEFAULT_BASE)
+        self.assertFalse(creds.base_explicit)
+        self.assertTrue(creds.base_is_default)
 
     def test_mcp_token_and_email_from_environment(self):
         creds = self.load(
@@ -203,6 +238,27 @@ class LoadCredentialsFileTests(ConfigTestCase):
         )
         creds = self.load(base="https://explicit.example.test")
         self.assertEqual(creds.base, "https://explicit.example.test")
+        self.assertTrue(creds.base_explicit)
+
+    def test_file_cn_base_marks_base_as_pinned(self):
+        _write_json(
+            self.cwd / CREDS_FILENAME,
+            {"app_id": "a", "app_secret": "b", "base": DEFAULT_BASE},
+        )
+        creds = self.load()
+        self.assertEqual(creds.base, DEFAULT_BASE)
+        self.assertTrue(creds.base_explicit)
+        self.assertFalse(creds.base_is_default)
+
+    def test_file_without_base_keeps_default_discovery(self):
+        _write_json(
+            self.cwd / CREDS_FILENAME,
+            {"app_id": "a", "app_secret": "b"},
+        )
+        creds = self.load()
+        self.assertEqual(creds.base, DEFAULT_BASE)
+        self.assertFalse(creds.base_explicit)
+        self.assertTrue(creds.base_is_default)
 
     def test_malformed_local_file_is_ignored(self):
         (self.cwd / CREDS_FILENAME).write_text("not-json{", encoding="utf-8")
